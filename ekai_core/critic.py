@@ -1,51 +1,45 @@
-def critique_project(description):
-    text = description.lower()
+"""Compatibility adapter for Project Critique workflow."""
 
-    code_quality = 50
-    architecture = 50
-    ml_depth = 40
-    documentation = 45
+from __future__ import annotations
 
-    strengths = []
-    weaknesses = []
-    suggestions = []
+from ekai_core.modules.fallback_baseline import critique_project_baseline
 
-    if "clean" in text or "modular" in text:
-        code_quality += 20
-        strengths.append("Clean and modular code structure.")
 
-    if "architecture" in text or "design" in text:
-        architecture += 20
-        strengths.append("Thoughtful architecture design.")
+def critique_project(
+    description: str,
+) -> tuple[int, int, int, int, int, str, list[str], list[str], list[str]]:
+    """Critique a project description using the v2 deterministic baseline & DecisionEngine.
 
-    if "machine learning" in text or "ml" in text or "model" in text:
-        ml_depth += 30
-        strengths.append("Uses machine learning effectively.")
-    else:
-        weaknesses.append("ML usage is unclear or shallow.")
-        suggestions.append("Clearly explain ML models and evaluation.")
+    Preserves the legacy 9-tuple signature for app.py compatibility:
+    (overall, code_quality, architecture, ml_depth, documentation,
+     confidence, strengths, weaknesses, suggestions).
 
-    if "readme" in text or "documentation" in text:
-        documentation += 25
-        strengths.append("Good documentation provided.")
-    else:
-        weaknesses.append("Documentation is weak or missing.")
-        suggestions.append("Add a clear README with setup and results.")
+    Note: In the legacy UI (`app.py`), the 4th and 5th metric slots are labeled
+    "ML Depth" and "Documentation". This Phase 2.3 compatibility adapter maps
+    `strategist.innovation.score` (domain depth) and `profile.completeness_score`
+    into those slots without penalizing non-ML projects; the UI labels will be
+    aligned with v2 schemas in Phase 2.6.
+    """
+    result = critique_project_baseline(description)
+    overall = result.decision.overall_score
+    code_quality = result.strategist.technical_feasibility.score
+    architecture = result.strategist.scalability.score
+    domain_depth = result.strategist.innovation.score
+    documentation = result.profile.completeness_score
+    confidence = result.decision.confidence
 
-    overall = int((code_quality + architecture + ml_depth + documentation) / 4)
-
-    if overall >= 75:
-        confidence = "High"
-    elif overall >= 55:
-        confidence = "Medium"
-    else:
-        confidence = "Low"
-
+    strengths = list(result.critic.strengths)
+    weaknesses = list(
+        result.critic.technical_weaknesses
+        + result.critic.architectural_risks
+        + result.critic.security_concerns
+    )
+    suggestions = list(result.critic.strategic_improvements)
     return (
         overall,
         code_quality,
         architecture,
-        ml_depth,
+        domain_depth,
         documentation,
         confidence,
         strengths,

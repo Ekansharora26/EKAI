@@ -1,36 +1,27 @@
-def evaluate_idea(text):
-    text = text.lower()
+"""Compatibility adapter for Idea Evaluation workflow."""
 
-    viability = 50
-    differentiation = 50
-    resume_impact = 50
-    verdict = "PIVOT ⚠️"
+from __future__ import annotations
 
-    do_next = []
-    avoid = []
+from ekai_core.modules.fallback_baseline import evaluate_idea_baseline
 
-    if "chatbot" in text or "todo" in text:
-        viability = 30
-        differentiation = 20
-        resume_impact = 25
-        verdict = "KILL ❌"
-        avoid.append("Do not build a generic chatbot or todo app.")
-        do_next.append("Identify a niche, real-world problem instead.")
+_VERDICT_DISPLAY = {
+    "BUILD": "BUILD ✅",
+    "PIVOT": "PIVOT ⚠️",
+    "KILL": "KILL ❌",
+}
 
-    if "ai" in text:
-        viability += 20
-        resume_impact += 15
-        do_next.append("Clearly define the AI component and evaluation metrics.")
 
-    if "agent" in text:
-        differentiation += 25
-        resume_impact += 20
-        verdict = "BUILD ✅"
-        do_next.append("Design the agent workflow and decision logic.")
-        do_next.append("Show autonomy, not just responses.")
+def evaluate_idea(text: str) -> tuple[str, int, int, int, list[str], list[str]]:
+    """Evaluate a project idea using the v2 deterministic baseline & DecisionEngine.
 
-    if verdict == "PIVOT ⚠️":
-        do_next.append("Refine the idea with a unique angle or target user.")
-        avoid.append("Avoid adding features without a clear impact.")
-
+    Preserves the legacy 6-tuple signature for app.py compatibility:
+    (verdict, viability, differentiation, resume_impact, do_next, avoid).
+    """
+    result = evaluate_idea_baseline(text)
+    verdict = _VERDICT_DISPLAY[result.decision.verdict]
+    viability = result.strategist.technical_feasibility.score
+    differentiation = result.strategist.innovation.score
+    resume_impact = result.strategist.practical_usefulness.score
+    do_next = list(result.strategist.recommended_next_steps)
+    avoid = list(result.strategist.anti_patterns)
     return verdict, viability, differentiation, resume_impact, do_next, avoid
