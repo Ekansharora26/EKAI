@@ -229,6 +229,42 @@ class TestEKAIEngine(unittest.TestCase):
         time.sleep(0.05)
         self.assertEqual(res.critic.model_dump(), snapshot_critic)
 
+    def test_strategist_timeout_preserves_live_critic(self) -> None:
+        release_slow = threading.Event()
+        live_critic = _sample_critic()
+
+        def strategist_times_out(_prompt, schema):
+            if schema is ProjectProfile:
+                return _sample_profile()
+            if schema is StrategistReport:
+                release_slow.wait(timeout=2.0)
+                return _sample_strategist()
+            if schema is CriticReport:
+                return live_critic
+            raise AssertionError(schema)
+
+        start = time.perf_counter()
+        res = EKAIEngine(
+            provider=_StubProvider(strategist_times_out),
+            module_timeout_seconds=0.15,
+            concurrent=True,
+        ).evaluate(RAW_SAMPLE)
+        elapsed = time.perf_counter() - start
+        snapshot_strat = res.strategist.model_dump()
+
+        self.assertLess(elapsed, 1.0)
+        self.assertEqual(res.execution_mode, "partial_fallback")
+        self.assertTrue(res.execution_metadata.modules["strategist"].used_fallback)
+        self.assertTrue(res.execution_metadata.modules["strategist"].timed_out)
+        self.assertEqual(res.execution_metadata.modules["strategist"].error_type, "TimeoutError")
+        self.assertFalse(res.execution_metadata.modules["critic"].used_fallback)
+        self.assertEqual(res.critic.security_concerns, ["Matched secrets may leak into stdout logs."])
+
+        # Late completion must not mutate returned EvaluationResult
+        release_slow.set()
+        time.sleep(0.05)
+        self.assertEqual(res.strategist.model_dump(), snapshot_strat)
+
     def test_malformed_json_retry_count_and_roadmap_failure_isolation(self) -> None:
         calls = {"strategist": 0}
 

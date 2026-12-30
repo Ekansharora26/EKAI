@@ -24,6 +24,7 @@ from ekai_core.modules.fallback_baseline import build_fallback_strategist_and_cr
 from ekai_core.modules.input_intelligence import analyze_input
 from ekai_core.modules.roadmap_generator import generate_roadmap
 from ekai_core.modules.strategist import evaluate_strategy
+from ekai_core.modules.text_utils import dedupe_preserve_order
 from ekai_core.schemas import (
     CriticReport,
     DecisionSummary,
@@ -326,12 +327,25 @@ class EKAIEngine:
             "roadmap_generator": _to_module_metadata(rm_res, rm_ms),
         }
 
-        all_warnings = (
+        all_warnings = dedupe_preserve_order(
             list(p_res.warnings)
             + list(s_res.warnings)
             + list(c_res.warnings)
             + list(rm_res.warnings)
         )
+        # Propagate upstream execution/grounding/truncation warnings into DecisionRationale
+        # key_uncertainties without modifying any score, verdict, or confidence value.
+        if decision.decision_rationale is not None and all_warnings:
+            merged_uncertainties = dedupe_preserve_order(
+                list(decision.decision_rationale.key_uncertainties) + all_warnings
+            )
+            decision = decision.model_copy(
+                update={
+                    "decision_rationale": decision.decision_rationale.model_copy(
+                        update={"key_uncertainties": merged_uncertainties}
+                    )
+                }
+            )
         metadata = ExecutionMetadata(
             total_duration_ms=total_ms,
             concurrent_execution=self.concurrent,

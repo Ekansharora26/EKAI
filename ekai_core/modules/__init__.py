@@ -8,6 +8,11 @@ from ekai_core.modules.decision_engine import (
     DecisionEngine,
     compute_overall_risk_score,
 )
+from ekai_core.modules.decision_intelligence import (
+    build_decision_rationale,
+    build_strategic_alternatives,
+    validate_decision_consistency,
+)
 from ekai_core.modules.fallback_baseline import (
     classify_category,
     critique_project_baseline,
@@ -32,6 +37,8 @@ __all__ = [
     "DEFAULT_RISK_PENALTY_WEIGHT",
     "DecisionEngine",
     "analyze_input",
+    "build_decision_rationale",
+    "build_strategic_alternatives",
     "classify_category",
     "compute_overall_risk_score",
     "critique_architecture",
@@ -40,6 +47,7 @@ __all__ = [
     "evaluate_strategy",
     "generate_roadmap",
     "is_claim_grounded_in_source",
+    "validate_decision_consistency",
     "validate_evidence_grounding",
     "validate_roadmap_dag",
 ]

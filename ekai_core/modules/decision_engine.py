@@ -10,6 +10,11 @@ from __future__ import annotations
 import re
 from typing import Literal
 
+from ekai_core.modules.decision_intelligence import build_decision_rationale
+from ekai_core.modules.risk_rules import (
+    _CRITICAL_TEXT_RE,
+    has_critical_blocker_finding,
+)
 from ekai_core.schemas import (
     CriterionScore,
     CriticReport,
@@ -114,63 +119,196 @@ _SEVERITY_WEIGHTS: dict[str, int] = {
     "low": 6,
 }
 
-_CRITICAL_TEXT_RE = re.compile(
-    r"\b(sql injection|plaintext|hardcoded secret|rce|remote code execution|xss|csrf|unauthenticated|data loss|credential leak|critical)\b",
-    re.IGNORECASE,
+# Canonical root-cause alias patterns used to consolidate semantically
+# equivalent structured and legacy findings without exact-string fragility.
+_CANONICAL_ROOT_CAUSE_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
+    (
+        "no_tests",
+        re.compile(
+            r"\b(automated test\w*|unit(?:/integration)? test\w*|integration test\w*|evaluation metrics?|evaluation criteria|testing,\s*validation)\b",
+            re.IGNORECASE,
+        ),
+    ),
+    (
+        "no_docs",
+        re.compile(r"\b(documentation|readme)\b", re.IGNORECASE),
+    ),
+    (
+        "no_modularity",
+        re.compile(r"\b(modularity|code structure|not modular|lacks modularity)\b", re.IGNORECASE),
+    ),
+    (
+        "missing_auth",
+        re.compile(
+            r"\b(authentication|authorization|access control|input validation)\b",
+            re.IGNORECASE,
+        ),
+    ),
+    (
+        "no_persistence",
+        re.compile(
+            r"\b(persistence|storage design|on restart)\b",
+            re.IGNORECASE,
+        ),
+    ),
+    (
+        "underspecified_scope",
+        re.compile(
+            r"\b(underspecified scope|undefined failure modes|runtime constraints without explicit specification)\b",
+            re.IGNORECASE,
+        ),
+    ),
 )
+
+# Non-critical information gaps are kept separate from concrete engineering
+# risks so incomplete input does not inflate overall_risk_score into a fake
+# critical/KILL condition.
+_INFO_GAP_BUCKET_CAPS: dict[str, int] = {
+    "missing_requirement": 12,
+    "assumption": 10,
+}
+
+
+def _canonical_root_cause(text: str) -> str | None:
+    """Return a canonical root-cause key if text unambiguously matches one."""
+    for canonical, pattern in _CANONICAL_ROOT_CAUSE_PATTERNS:
+        if pattern.search(text):
+            return canonical
+    return None
 
 
 def compute_overall_risk_score(critic: CriticReport) -> int:
     """Deterministically compute overall_risk_score (0-100) from CriticReport findings.
 
-    - Severity-aware: uses explicit `risk_findings` when present (or infers severity
-      from legacy string lists).
-    - Deduplicated: collapses duplicate root causes so one issue is never counted
-      across multiple categories, retaining the highest severity.
-    - Non-offsettable security/failure risks: generic `strengths` can only offset
-      moderate architectural/weakness/assumption/missing-requirement items, never
-      security, failure, or critical findings.
+    - Merges BOTH structured `risk_findings` AND legacy string buckets so a risk
+      is never silently dropped when the other representation is populated (INT-009).
+    - Severity-aware: preserves explicit `risk_findings` severity weights
+      (critical=32, high=22, medium=12, low=6) even when an equivalent legacy
+      item is also present. Only escalates when text matches `_CRITICAL_TEXT_RE`.
+    - Deduplicated by normalized root_cause, exact normalized description, or
+      conservative canonical root-cause equivalence.
+    - Distinguishes concrete risks (security, failure, architecture, weakness)
+      from non-critical information gaps (missing_requirements, unrealistic_assumptions),
+      capping the aggregate offsettable contribution of non-critical info gaps.
+    - Non-offsettable security/failure/critical risks: generic `strengths` can only
+      offset non-critical architecture/weakness/assumption/missing_requirement items.
     """
     non_offsettable_risk = 0
-    offsettable_risk = 0
+    offsettable_concrete_risk = 0
+    offsettable_gap_by_bucket: dict[str, int] = {
+        "missing_requirement": 0,
+        "assumption": 0,
+    }
 
-    if critic.risk_findings:
-        deduped: dict[str, RiskFinding] = {}
-        severity_rank = {"critical": 4, "high": 3, "medium": 2, "low": 1}
-        for finding in critic.risk_findings:
-            key = (finding.root_cause or finding.description).strip().lower()
-            existing = deduped.get(key)
-            if existing is None or severity_rank[finding.severity] > severity_rank[existing.severity]:
-                deduped[key] = finding
+    severity_rank = {"critical": 4, "high": 3, "medium": 2, "low": 1}
 
-        for finding in deduped.values():
-            weight = _SEVERITY_WEIGHTS[finding.severity]
-            if finding.category in {"security", "failure"} or finding.severity == "critical":
-                non_offsettable_risk += weight
+    # 1. Collect deduplicated structured risk_findings.
+    structured_by_key: dict[str, RiskFinding] = {}
+    structured_norm_descs: list[tuple[str, str]] = []  # (key, normalized_description)
+    structured_by_canonical: dict[str, str] = {}  # canonical_root -> structured key
+
+    for finding in critic.risk_findings:
+        desc_norm = finding.description.strip().lower()
+        root_norm = finding.root_cause.strip().lower()
+        key = root_norm or desc_norm
+        if not key:
+            continue
+        existing = structured_by_key.get(key)
+        if existing is None or severity_rank[finding.severity] > severity_rank[existing.severity]:
+            structured_by_key[key] = finding
+        if desc_norm:
+            structured_norm_descs.append((key, desc_norm))
+        # Register canonical root-cause alias from explicit root_cause or description.
+        if root_norm in {name for name, _ in _CANONICAL_ROOT_CAUSE_PATTERNS}:
+            structured_by_canonical.setdefault(root_norm, key)
+        else:
+            canonical = _canonical_root_cause(desc_norm) or _canonical_root_cause(root_norm)
+            if canonical is not None:
+                structured_by_canonical.setdefault(canonical, key)
+
+    def _match_structured_key(legacy_norm: str) -> str | None:
+        """Return matching structured key via root_cause, description, or canonical equivalence."""
+        if legacy_norm in structured_by_key:
+            return legacy_norm
+        for skey, sdesc in structured_norm_descs:
+            if legacy_norm == sdesc:
+                return skey
+        canonical = _canonical_root_cause(legacy_norm)
+        if canonical is not None and canonical in structured_by_canonical:
+            return structured_by_canonical[canonical]
+        return None
+
+    # Track combined entries as key -> (weight, is_non_offsettable, bucket_kind, from_structured)
+    # bucket_kind is "concrete" | "missing_requirement" | "assumption"
+    combined: dict[str, tuple[int, bool, str, bool]] = {}
+    for key, finding in structured_by_key.items():
+        weight = _SEVERITY_WEIGHTS[finding.severity]
+        is_non_off = finding.category in {"security", "failure"} or finding.severity == "critical"
+        combined[key] = (weight, is_non_off, "concrete", True)
+
+    # 2. Merge legacy string buckets without ignoring them when risk_findings is non-empty.
+    legacy_buckets: tuple[tuple[str, list[str], int, bool, str], ...] = (
+        ("security", critic.security_concerns, 20, True, "concrete"),
+        ("failure", critic.potential_failures, 14, True, "concrete"),
+        ("architecture", critic.architectural_risks, 14, False, "concrete"),
+        ("weakness", critic.technical_weaknesses, 10, False, "concrete"),
+        ("assumption", critic.unrealistic_assumptions, 5, False, "assumption"),
+        ("missing_requirement", critic.missing_requirements, 4, False, "missing_requirement"),
+    )
+    for _cat, items, base_w, is_non_off_bucket, bucket_kind in legacy_buckets:
+        for item in items:
+            norm = item.strip().lower()
+            if not norm:
+                continue
+            is_crit = bool(_CRITICAL_TEXT_RE.search(norm))
+            legacy_w = max(base_w, _SEVERITY_WEIGHTS["critical"]) if is_crit else base_w
+            legacy_non_off = is_non_off_bucket or is_crit
+            effective_kind = "concrete" if is_crit else bucket_kind
+
+            matched_key = _match_structured_key(norm)
+            if matched_key is None:
+                canonical = _canonical_root_cause(norm)
+                target_key = canonical if (canonical is not None and not is_crit) else norm
             else:
-                offsettable_risk += weight
-    else:
-        seen: set[str] = set()
-        buckets: tuple[tuple[str, list[str], int, bool], ...] = (
-            ("security", critic.security_concerns, 20, True),
-            ("failure", critic.potential_failures, 14, True),
-            ("architecture", critic.architectural_risks, 14, False),
-            ("weakness", critic.technical_weaknesses, 10, False),
-            ("assumption", critic.unrealistic_assumptions, 10, False),
-            ("missing_requirement", critic.missing_requirements, 8, False),
-        )
-        for _cat, items, base_w, is_non_offsettable in buckets:
-            for item in items:
-                norm = item.strip().lower()
-                if not norm or norm in seen:
-                    continue
-                seen.add(norm)
-                is_crit = bool(_CRITICAL_TEXT_RE.search(norm))
-                weight = max(base_w, _SEVERITY_WEIGHTS["critical"]) if is_crit else base_w
-                if is_non_offsettable or is_crit:
-                    non_offsettable_risk += weight
+                target_key = matched_key
+
+            prev = combined.get(target_key)
+            if prev is None:
+                combined[target_key] = (legacy_w, legacy_non_off, effective_kind, False)
+            else:
+                prev_w, prev_non_off, prev_kind, from_structured = prev
+                if from_structured:
+                    # Preserve explicit structured severity unless legacy text introduces a critical trigger.
+                    new_w = max(prev_w, _SEVERITY_WEIGHTS["critical"]) if is_crit else prev_w
+                    new_non_off = prev_non_off or is_crit
+                    combined[target_key] = (new_w, new_non_off, prev_kind, True)
                 else:
-                    offsettable_risk += weight
+                    # Merge two legacy items: keep highest weight and concrete classification.
+                    new_kind = (
+                        "concrete"
+                        if (prev_kind == "concrete" or effective_kind == "concrete")
+                        else prev_kind
+                    )
+                    combined[target_key] = (
+                        max(prev_w, legacy_w),
+                        prev_non_off or legacy_non_off,
+                        new_kind,
+                        False,
+                    )
+
+    for weight, is_non_off, bucket_kind, _from_structured in combined.values():
+        if is_non_off:
+            non_offsettable_risk += weight
+        elif bucket_kind in _INFO_GAP_BUCKET_CAPS:
+            offsettable_gap_by_bucket[bucket_kind] += weight
+        else:
+            offsettable_concrete_risk += weight
+
+    capped_gap_risk = sum(
+        min(_INFO_GAP_BUCKET_CAPS[bucket], total)
+        for bucket, total in offsettable_gap_by_bucket.items()
+    )
+    offsettable_risk = offsettable_concrete_risk + capped_gap_risk
 
     mitigation_credit = min(12, len(critic.strengths) * 4)
     mitigated_offsettable = max(0, offsettable_risk - mitigation_credit)
@@ -241,6 +379,9 @@ class DecisionEngine:
             c_cons -= 40
         if overall_score >= 75 and c_comp < 35:
             c_cons -= 25
+        contradiction_count = sum(1 for item in profile.contradictions if item.strip())
+        if contradiction_count > 0:
+            c_cons -= min(60, contradiction_count * 20)
         c_cons = clamp_score(c_cons)
 
         conf_raw = 0.40 * c_comp + 0.30 * c_evid + 0.20 * c_miss + 0.10 * c_cons
@@ -253,10 +394,13 @@ class DecisionEngine:
         else:
             band = "Low"
 
+        contradiction_note = (
+            f" [contradictions={contradiction_count}]" if contradiction_count > 0 else ""
+        )
         trace = (
             f"Confidence={conf_score} ({band}) via "
             f"0.40*completeness({c_comp}) + 0.30*evidence({c_evid}) + "
-            f"0.20*missing_info({c_miss}) + 0.10*consistency({c_cons})"
+            f"0.20*missing_info({c_miss}) + 0.10*consistency({c_cons}){contradiction_note}"
         )
         return conf_score, band, trace
 
@@ -272,6 +416,7 @@ class DecisionEngine:
         stated_facts_count: int,
         explicit_scope: bool,
         is_commodity_clone: bool,
+        has_critical_blocker: bool = False,
     ) -> Literal["BUILD", "PIVOT", "KILL"]:
         """Apply mutually exclusive priority rules (KILL -> BUILD -> PIVOT)."""
         has_sufficient_evidence = completeness_score >= 50 and (
@@ -296,9 +441,11 @@ class DecisionEngine:
         ):
             return "KILL"
 
-        # Priority 2: BUILD criteria
+        # Priority 2: BUILD criteria (ADV-01: blocked by any unresolved critical
+        # security or failure RiskFinding so positive prose cannot conceal a critical defect).
         if (
-            overall_score >= 70
+            not has_critical_blocker
+            and overall_score >= 70
             and technical_feasibility >= 55
             and practical_usefulness >= 55
             and overall_risk_score < 75
@@ -348,6 +495,7 @@ class DecisionEngine:
         overall_score = clamp_score(base_score - risk_penalty)
         rating_band = compute_rating_band(overall_score)
 
+        has_critical_blocker = has_critical_blocker_finding(critic)
         verdict = self.determine_verdict(
             overall_score=overall_score,
             technical_feasibility=scores["technical_feasibility"],
@@ -358,6 +506,7 @@ class DecisionEngine:
             stated_facts_count=len(profile.stated_facts),
             explicit_scope=explicit_scope,
             is_commodity_clone=is_commodity_clone,
+            has_critical_blocker=has_critical_blocker,
         )
 
         conf_score, confidence, conf_trace = self.calculate_confidence(
@@ -388,6 +537,19 @@ class DecisionEngine:
             f"Verdict={verdict}. {conf_trace}."
         )
 
+        rationale = build_decision_rationale(
+            profile=profile,
+            strategist=strategist,
+            critic=critic,
+            verdict=verdict,
+            overall_score=overall_score,
+            scores=scores,
+            cost_adjustments=cost_adjustments,
+            explicit_scope=explicit_scope,
+            is_commodity_clone=is_commodity_clone,
+            has_critical_blocker=has_critical_blocker,
+        )
+
         return DecisionSummary(
             overall_score=overall_score,
             rating_band=rating_band,
@@ -398,4 +560,5 @@ class DecisionEngine:
             weighted_breakdown=weighted_breakdown,
             cost_adjustments=cost_adjustments,
             calculation_explanation=explanation,
+            decision_rationale=rationale,
         )

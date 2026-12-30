@@ -143,6 +143,43 @@ class TestCriticV2(unittest.TestCase):
         self.assertEqual(res_net.retry_count, 0)
         self.assertEqual(provider_net.generate_structured.call_count, 1)
 
+    def test_phase_33c_domain_checklists_and_defensive_guidance(self) -> None:
+        from ekai_core.modules.critic import (
+            DOMAIN_ADVERSARIAL_CHECKLISTS,
+            _SYSTEM_INSTRUCTION,
+            format_domain_checklist,
+            get_domain_checklist,
+        )
+        from ekai_core.modules.decision_engine import CATEGORY_WEIGHTS
+
+        # Every DecisionEngine category must have a dedicated non-empty checklist
+        self.assertEqual(set(DOMAIN_ADVERSARIAL_CHECKLISTS.keys()), set(CATEGORY_WEIGHTS.keys()))
+        for cat in CATEGORY_WEIGHTS:
+            items = get_domain_checklist(cat)
+            self.assertGreaterEqual(len(items), 3)
+            self.assertIn(cat, format_domain_checklist(cat))
+
+        # Unknown category falls back cleanly to General Software Engineering
+        self.assertEqual(
+            get_domain_checklist("Quantum Underwater Basket Weaving"),
+            DOMAIN_ADVERSARIAL_CHECKLISTS["General Software Engineering"],
+        )
+
+        # Prompt injects the project's category-specific checks and preserves independence
+        profile = _make_profile().model_copy(update={"category": "AI/ML"})
+        provider = MagicMock()
+        provider.generate_structured.return_value = CriticReport(overall_risk_score=10)
+        critique_architecture(profile, profile.raw_input, provider=provider)
+        sent_prompt = provider.generate_structured.call_args.args[0]
+        self.assertIn("Domain-Specific Adversarial Checks (AI/ML):", sent_prompt)
+        self.assertIn("Hallucination", sent_prompt)
+        self.assertNotIn("Memory safety, undefined behavior", sent_prompt)
+        self.assertIn("NOT received a StrategistReport", sent_prompt)
+
+        # System instruction explicitly protects defensive/research/educational security tools
+        self.assertIn("defensive security tools", _SYSTEM_INSTRUCTION)
+        self.assertIn("Do NOT invent technologies", _SYSTEM_INSTRUCTION)
+
 
 if __name__ == "__main__":
     unittest.main()

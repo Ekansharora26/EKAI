@@ -120,6 +120,68 @@ class CriticReport(_EKAIModel):
     strategic_improvements: list[str] = Field(default_factory=list)
 
 
+class StrategicAlternative(_EKAIModel):
+    """Structured comparison of a strategic option grounded in evaluation data."""
+
+    strategy_type: Literal[
+        "phased_implementation",
+        "scope_reduction",
+        "technical_redesign",
+        "resource_adjustment",
+        "abandon_or_replace",
+        "full_implementation",
+        "discovery_first",
+    ]
+    title: str = Field(..., min_length=1)
+    expected_benefit: str = Field(..., min_length=1)
+    technical_complexity: str = Field(..., min_length=1)
+    resource_implications: str = Field(..., min_length=1)
+    risk_exposure: str = Field(..., min_length=1)
+    feasibility_viability_impact: str = Field(..., min_length=1)
+    gained: str = Field(..., min_length=1)
+    sacrificed: str = Field(..., min_length=1)
+    grounded_in: list[str] = Field(default_factory=list)
+    recommended: bool = False
+
+
+class ConsistencyFinding(_EKAIModel):
+    """Structured finding produced by deterministic decision-consistency checks."""
+
+    code: str = Field(..., min_length=1)
+    severity: Literal["critical", "warning"]
+    message: str = Field(..., min_length=1)
+    field_path: str = ""
+
+
+class DecisionRationale(_EKAIModel):
+    """Structured deterministic rationale explaining why a verdict was reached."""
+
+    verdict_rule: str = Field(..., min_length=1)
+    maturity_stage: Literal[
+        "underspecified",
+        "concept",
+        "scoped_idea",
+        "prototype_or_project",
+    ]
+    viability_quadrant: Literal[
+        "viable_and_feasible",
+        "feasible_low_viability",
+        "valuable_unproven",
+        "weak_both",
+    ]
+    supporting_evidence: list[str] = Field(default_factory=list)
+    opposing_evidence: list[str] = Field(default_factory=list)
+    critical_blockers: list[str] = Field(default_factory=list)
+    key_uncertainties: list[str] = Field(default_factory=list)
+    conditions_to_change_verdict: list[str] = Field(default_factory=list)
+    trade_offs: list[str] = Field(default_factory=list)
+    strategic_alternatives: list[str] = Field(default_factory=list)
+    why_preferred_over_alternative: str = Field(..., min_length=1)
+    structured_alternatives: list[StrategicAlternative] = Field(default_factory=list)
+    consistency_findings: list[ConsistencyFinding] = Field(default_factory=list)
+    is_consistent: bool = True
+
+
 class DecisionSummary(_EKAIModel):
     """Deterministic weighted decision, rating band, and explainable math trace."""
 
@@ -132,6 +194,7 @@ class DecisionSummary(_EKAIModel):
     weighted_breakdown: dict[str, float] = Field(default_factory=dict)
     cost_adjustments: dict[str, dict[str, int]] = Field(default_factory=dict)
     calculation_explanation: str = Field(..., min_length=1)
+    decision_rationale: DecisionRationale | None = None
 
     @field_validator("weighted_breakdown")
     @classmethod

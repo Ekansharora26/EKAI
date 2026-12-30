@@ -9,6 +9,7 @@ from __future__ import annotations
 
 from collections import deque
 
+from ekai_core.modules.text_utils import dedupe_preserve_order
 from ekai_core.schemas import (
     CriticReport,
     DecisionSummary,
@@ -64,16 +65,7 @@ def validate_roadmap_dag(milestones: list[RoadmapMilestone]) -> None:
         raise ValueError("Circular dependency detected in roadmap milestones.")
 
 
-def _dedupe(items: list[str]) -> list[str]:
-    seen: set[str] = set()
-    result: list[str] = []
-    for item in items:
-        cleaned = item.strip()
-        key = cleaned.lower()
-        if cleaned and key not in seen:
-            seen.add(key)
-            result.append(cleaned)
-    return result
+_dedupe = dedupe_preserve_order
 
 
 def _high_risk_sources_and_mitigations(critic: CriticReport) -> tuple[list[MilestoneSource], list[str]]:
@@ -427,14 +419,32 @@ def _build_verdict_roadmap_for_pivot(
                 detail="Sharpen problem statement and constraints before investing in implementation.",
             )
         )
+    rationale = decision.decision_rationale
+    maturity = rationale.maturity_stage if rationale is not None else "concept"
+    if maturity in {"underspecified", "concept"}:
+        m1_title = "Discovery: Clarify Problem, Users & Scope"
+        m1_objective = (
+            "Early-stage maturity detected: resolve missing details, contradictions, "
+            "and ambiguities before committing to architecture or code."
+        )
+    elif maturity == "prototype_or_project":
+        m1_title = "Close Architecture & Hardening Gaps"
+        m1_objective = (
+            "Active project maturity detected: resolve specification, security, "
+            "and contradiction gaps blocking production readiness."
+        )
+    else:
+        m1_title = "Resolve Specification Gaps & Ambiguities"
+        m1_objective = "Eliminate missing details, contradictions, and ambiguities identified in intake."
+
     milestones.append(
         RoadmapMilestone(
             id="M1",
-            title="Resolve Specification Gaps & Ambiguities",
+            title=m1_title,
             phase="short_term",
             priority="critical",
             effort="low",
-            objective="Eliminate missing details, contradictions, and ambiguities identified in intake.",
+            objective=m1_objective,
             deliverables=gap_items,
             dependencies=[],
             acceptance_criteria=["Problem, target user, constraints, and non-goals are explicitly documented."],
@@ -447,6 +457,16 @@ def _build_verdict_roadmap_for_pivot(
     risk_sources, risk_mitigations = _high_risk_sources_and_mitigations(critic)
     blocker_items = list(risk_mitigations)
     m2_sources = list(risk_sources)
+    if rationale is not None and rationale.verdict_rule == "pivot_blocked_by_critical_finding":
+        for idx, blocker in enumerate(rationale.critical_blockers):
+            blocker_items.insert(0, f"BUILD blocker: {blocker}")
+            m2_sources.append(
+                MilestoneSource(
+                    source_type="decision_summary",
+                    source_field=f"decision_rationale.critical_blockers[{idx}]",
+                    detail=blocker,
+                )
+            )
     if strategist.is_commodity_clone:
         detail = "Project resembles a commodity pattern; define concrete technical or domain differentiation."
         blocker_items.insert(0, detail)

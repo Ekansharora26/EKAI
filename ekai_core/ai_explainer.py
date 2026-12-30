@@ -6,6 +6,12 @@ from typing import Callable
 
 from dotenv import load_dotenv
 
+from ekai_core.modules.text_utils import (
+    MAX_INPUT_CHARS,
+    UNTRUSTED_DATA_INSTRUCTION,
+    fence_untrusted_submission,
+)
+
 DEFAULT_MODEL = "gemini-3.5-flash-lite"
 _PROJECT_ROOT = Path(__file__).resolve().parent.parent
 _ENV_PATH = _PROJECT_ROOT / ".env"
@@ -18,7 +24,8 @@ _SYSTEM_INSTRUCTION = (
     "You are a senior software engineer explaining an engineering evaluation decision. "
     "Explain the reasoning calmly, professionally, and concisely. "
     "Ground your explanation in the specific idea or project details, scores, and "
-    "recommendations provided. Avoid hype; be honest and constructive."
+    "recommendations provided. Avoid hype; be honest and constructive. "
+    f"{UNTRUSTED_DATA_INSTRUCTION}"
 )
 
 
@@ -44,10 +51,17 @@ def _redact_secrets(text: str, api_key: str = "") -> str:
 
 
 def _build_prompt(context: str) -> str:
+    fenced, was_truncated = fence_untrusted_submission(context, max_chars=MAX_INPUT_CHARS)
+    note = (
+        f"\n[Note: Context was truncated to {MAX_INPUT_CHARS} characters.]"
+        if was_truncated
+        else ""
+    )
     return (
         "Review the following EKAI engineering evaluation and explain the decision "
-        "rationale clearly in 3-5 concise sentences.\n\n"
-        f"{context.strip()}"
+        "rationale clearly in 3-5 concise sentences.\n"
+        f"{UNTRUSTED_DATA_INSTRUCTION}{note}\n\n"
+        f"{fenced}"
     )
 
 

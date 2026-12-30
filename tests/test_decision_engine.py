@@ -298,6 +298,214 @@ class TestDecisionEngine(unittest.TestCase):
             "KILL",
         )
 
+    def test_int009_risk_aggregation_merges_structured_and_legacy_without_double_counting(self) -> None:
+        # 1. Empty risk fields
+        self.assertEqual(compute_overall_risk_score(CriticReport(overall_risk_score=0)), 0)
+
+        # 2. Structured findings only (high security = 22)
+        structured_only = CriticReport(
+            overall_risk_score=0,
+            risk_findings=[
+                RiskFinding(
+                    category="security",
+                    description="Missing rate limiting on login",
+                    severity="high",
+                    root_cause="no_rate_limit",
+                )
+            ],
+        )
+        self.assertEqual(compute_overall_risk_score(structured_only), 22)
+
+        # 3. Legacy findings only (security_concerns = 20)
+        legacy_only = CriticReport(
+            overall_risk_score=0,
+            security_concerns=["Secrets logged to stdout"],
+        )
+        self.assertEqual(compute_overall_risk_score(legacy_only), 20)
+
+        # 4. Both fields with DIFFERENT risks -> both preserved (22 + 20 = 42)
+        distinct_both = CriticReport(
+            overall_risk_score=0,
+            risk_findings=[
+                RiskFinding(
+                    category="security",
+                    description="Missing rate limiting on login",
+                    severity="high",
+                    root_cause="no_rate_limit",
+                )
+            ],
+            security_concerns=["Secrets logged to stdout"],
+        )
+        self.assertEqual(compute_overall_risk_score(distinct_both), 42)
+
+        # 5. Both fields with EQUIVALENT risks -> deduplicated, max weight kept (22)
+        equiv_both = CriticReport(
+            overall_risk_score=0,
+            risk_findings=[
+                RiskFinding(
+                    category="security",
+                    description="Missing rate limiting on login",
+                    severity="high",
+                    root_cause="no_rate_limit",
+                )
+            ],
+            security_concerns=["Missing rate limiting on login"],
+        )
+        self.assertEqual(compute_overall_risk_score(equiv_both), 22)
+
+        # 6. Critical security risk in legacy field while risk_findings has unrelated low item
+        #    Must escalate to critical (32) and NEVER be offset by strengths.
+        legacy_critical = CriticReport(
+            overall_risk_score=0,
+            risk_findings=[
+                RiskFinding(
+                    category="weakness",
+                    description="Minor naming inconsistency",
+                    severity="low",
+                    root_cause="naming",
+                )
+            ],
+            security_concerns=["SQL injection via raw string concatenation"],
+            strengths=["Clean code", "README", "Unit tests"],
+        )
+        # naming (6 - 12 -> 0) + legacy critical SQLi (32, non-offsettable) = 32
+        self.assertEqual(compute_overall_risk_score(legacy_critical), 32)
+
+    def test_risk_aggregation_semantic_dedup_and_info_gap_regression(self) -> None:
+        from ekai_core.modules.fallback_baseline import evaluate_idea_baseline
+
+        # 1. BM-13 regression: duplicated information gaps must NOT inflate risk into KILL.
+        bm13_text = "Mobile app for local farmers to sell produce directly to consumers."
+        bm13_res1 = evaluate_idea_baseline(bm13_text)
+        bm13_res2 = evaluate_idea_baseline(bm13_text)
+        self.assertEqual(bm13_res1.decision.verdict, "PIVOT")
+        self.assertLess(bm13_res1.critic.overall_risk_score, 85)
+        self.assertEqual(bm13_res1.model_dump(), bm13_res2.model_dump())
+
+        # 2. Explicit structured severity preserved when matched by equivalent legacy text.
+        critic_preserves_sev = CriticReport(
+            overall_risk_score=0,
+            risk_findings=[
+                RiskFinding(
+                    category="weakness",
+                    description="Automated testing or evaluation metrics are not specified.",
+                    severity="low",
+                    root_cause="no_tests",
+                ),
+                RiskFinding(
+                    category="security",
+                    description="Authentication, authorization, or input validation is not specified.",
+                    severity="medium",
+                    root_cause="missing_auth",
+                ),
+            ],
+            technical_weaknesses=["Automated testing or evaluation metrics are not specified."],
+            security_concerns=["Authentication, authorization, or input validation is not specified."],
+            missing_requirements=["Testing, validation, or evaluation criteria."],
+        )
+        # no_tests stays 6 (low, NOT 10) + missing_auth stays 12 (medium, NOT 20)
+        # missing_requirements matches no_tests via canonical equivalence -> consolidated!
+        self.assertEqual(compute_overall_risk_score(critic_preserves_sev), 18)
+
+        # 3. Multiple generic missing_requirements do NOT auto-become critical/high risk.
+        many_missing = CriticReport(
+            overall_risk_score=0,
+            missing_requirements=[
+                "Target user persona.",
+                "Deployment target.",
+                "Expected traffic volume.",
+                "Logging format.",
+                "SLI/SLO thresholds.",
+                "Rollback procedure.",
+            ],
+            unrealistic_assumptions=[
+                "Assumes zero downtime.",
+                "Assumes instant adoption.",
+                "Assumes unlimited budget.",
+            ],
+        )
+        # missing_requirements capped at 12 + unrealistic_assumptions capped at 10 = 22
+        self.assertEqual(compute_overall_risk_score(many_missing), 22)
+
+        # 4. Distinct concrete engineering risks remain independently counted (no gap cap).
+        distinct_concrete = CriticReport(
+            overall_risk_score=0,
+            security_concerns=["Missing CSRF protection on state-changing endpoint."],
+            potential_failures=["Queue overflow drops jobs silently."],
+            architectural_risks=["Tightly coupled monolith prevents independent scaling."],
+            technical_weaknesses=["Hardcoded timeout values across HTTP clients."],
+        )
+        # CSRF triggers critical (32) + failure (14) + arch (14) + weakness (10) = 70
+        self.assertEqual(compute_overall_risk_score(distinct_concrete), 70)
+
+    def test_phase_33e_contradiction_aware_confidence(self) -> None:
+        base_profile = ProjectProfile(
+            raw_input="Well-specified backend service with tests and docs for engineering teams.",
+            mode="idea",
+            category="Web Development",
+            summary="Backend service.",
+            stated_facts=["Fact 1", "Fact 2", "Fact 3", "Fact 4"],
+            inferred_assumptions=[],
+            missing_information=[],
+            contradictions=[],
+            completeness_score=100,
+            explicit_scope=True,
+            is_coherent=True,
+        )
+        strat = StrategistReport(
+            technical_feasibility=CriterionScore(name="Technical Feasibility", score=70, rationale="Solid."),
+            innovation=CriterionScore(name="Innovation", score=70, rationale="Good."),
+            implementation_complexity=CriterionScore(
+                name="Implementation Complexity", score=70, raw_score=30, is_cost_dimension=True, rationale="Low."
+            ),
+            scalability=CriterionScore(name="Scalability", score=70, rationale="Good."),
+            practical_usefulness=CriterionScore(name="Practical Usefulness", score=70, rationale="High."),
+            resource_requirements=CriterionScore(
+                name="Resource Requirements", score=70, raw_score=30, is_cost_dimension=True, rationale="Low."
+            ),
+        )
+        critic = CriticReport(overall_risk_score=10)
+
+        # 0 contradictions -> zero artificial penalty (c_cons=100 -> confidence=100)
+        c0, _b0, t0 = DecisionEngine.calculate_confidence(base_profile, strat, critic, overall_score=68)
+        self.assertEqual(c0, 100)
+        self.assertIn("consistency(100)", t0)
+        self.assertNotIn("contradictions=", t0)
+
+        # 1 contradiction -> c_cons=80 -> confidence = 40+30+20+8 = 98
+        p1 = base_profile.model_copy(update={"contradictions": ["Offline vs cloud API."]})
+        c1, _b1, t1 = DecisionEngine.calculate_confidence(p1, strat, critic, overall_score=68)
+        self.assertEqual(c1, 98)
+        self.assertIn("consistency(80)", t1)
+        self.assertIn("contradictions=1", t1)
+
+        # 2 contradictions -> c_cons=60 -> confidence = 40+30+20+6 = 96
+        p2 = base_profile.model_copy(
+            update={"contradictions": ["Offline vs cloud API.", "HIPAA claim vs no encryption."]}
+        )
+        c2, _b2, t2 = DecisionEngine.calculate_confidence(p2, strat, critic, overall_score=68)
+        self.assertEqual(c2, 96)
+        self.assertIn("consistency(60)", t2)
+        self.assertIn("contradictions=2", t2)
+
+        # 4 contradictions -> capped at -60 inside c_cons -> c_cons=40 -> confidence = 94
+        p4 = base_profile.model_copy(
+            update={"contradictions": ["C1", "C2", "C3", "C4"]}
+        )
+        c4, _b4, t4 = DecisionEngine.calculate_confidence(p4, strat, critic, overall_score=68)
+        self.assertEqual(c4, 94)
+        self.assertIn("consistency(40)", t4)
+        self.assertIn("contradictions=4", t4)
+
+        # Combined severe inconsistency (feas>=80 & risk>=75 -> -40) + 4 contradictions (-60) -> c_cons=0 (clamped)
+        high_feas = strat.model_copy(
+            update={"technical_feasibility": CriterionScore(name="Technical Feasibility", score=85, rationale="High.")}
+        )
+        high_risk = CriticReport(overall_risk_score=80)
+        cs, _bs, ts = DecisionEngine.calculate_confidence(p4, high_feas, high_risk, overall_score=68)
+        self.assertEqual(cs, 90)
+        self.assertIn("consistency(0)", ts)
+
 
 if __name__ == "__main__":
     unittest.main()

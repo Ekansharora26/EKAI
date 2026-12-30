@@ -132,6 +132,104 @@ class TestStrategistV2(unittest.TestCase):
         self.assertEqual(provider.generate_structured.call_count, 1)
         self.assertEqual(exec_res.error_type, "LLMRateLimitError")
 
+    def test_int006_blocks_short_fact_substring_spoofing_and_added_guarantees(self) -> None:
+        profile = _make_profile()
+        report = _make_strategist_report(
+            feas_facts=[
+                "CLI tool in Python",  # exact match -> KEEP
+                "Scanning Dockerfiles for CVEs",  # legitimate paraphrase/morphology -> KEEP
+                "CLI tool in Python achieving 10x speedup with zero bugs",  # spoofing + metric + guarantee -> REJECT
+                "CLI tool in Python guaranteeing 99.99% uptime",  # added guarantee + metric -> REJECT
+                "Offline caching strategy with Redis",  # missing_information -> REJECT
+                "Includes no Dockerfiles",  # polarity check handled safely
+            ],
+            feas_score=85,
+        )
+        provider = MagicMock()
+        provider.generate_structured.return_value = report
+
+        exec_res = evaluate_strategy(profile, profile.raw_input, provider=provider)
+        feas = exec_res.result.technical_feasibility
+        self.assertIn("CLI tool in Python", feas.facts)
+        self.assertIn("Scanning Dockerfiles for CVEs", feas.facts)
+        self.assertFalse(any("10x speedup" in f for f in feas.facts))
+        self.assertFalse(any("99.99%" in f for f in feas.facts))
+        self.assertFalse(any("Offline caching" in f for f in feas.facts))
+        self.assertTrue(any("10x speedup" in a for a in feas.assumptions))
+        self.assertTrue(any("99.99%" in a for a in feas.assumptions))
+        self.assertTrue(any("Offline caching" in a for a in feas.assumptions))
+
+        # Polarity flip rejected when source negates a term
+        neg_profile = profile.model_copy(
+            update={
+                "raw_input": "Build a Python CLI tool with no authentication and no caching.",
+                "stated_facts": ["Python CLI tool"],
+            }
+        )
+        neg_report = _make_strategist_report(feas_facts=["Includes authentication"])
+        provider2 = MagicMock()
+        provider2.generate_structured.return_value = neg_report
+        neg_res = evaluate_strategy(neg_profile, neg_profile.raw_input, provider=provider2)
+        self.assertEqual(neg_res.result.technical_feasibility.facts, [])
+
+    def test_phase_33b_rubric_anchors_consistency_and_boundaries(self) -> None:
+        from ekai_core.modules.strategist import (
+            EVALUATION_RUBRIC_ANCHORS,
+            _SYSTEM_INSTRUCTION,
+            format_rubric_anchors,
+        )
+
+        expected_dims = {
+            "technical_feasibility": "benefit",
+            "innovation": "benefit",
+            "implementation_complexity": "cost",
+            "scalability": "benefit",
+            "practical_usefulness": "benefit",
+            "resource_requirements": "cost",
+        }
+        self.assertEqual(set(EVALUATION_RUBRIC_ANCHORS.keys()), set(expected_dims.keys()))
+        for dim, expected_dir in expected_dims.items():
+            entry = EVALUATION_RUBRIC_ANCHORS[dim]
+            self.assertEqual(entry["direction"], expected_dir)
+            for band in ("low", "medium", "high"):
+                self.assertTrue(entry[band].strip())
+            self.assertIn("0-39", entry["low"])
+            self.assertIn("40-69", entry["medium"])
+            self.assertIn("70-100", entry["high"])
+
+        formatted = format_rubric_anchors()
+        for dim in expected_dims:
+            self.assertIn(dim, formatted)
+        self.assertIn("0-100", _SYSTEM_INSTRUCTION)
+        self.assertIn("raw_score", _SYSTEM_INSTRUCTION)
+        self.assertIn("MUST NOT receive high scores (70+)", _SYSTEM_INSTRUCTION)
+
+        # Verify system_instruction containing rubric anchors is passed to provider
+        profile = _make_profile()
+        provider = MagicMock()
+        provider.generate_structured.return_value = _make_strategist_report(feas_facts=[], feas_score=80)
+        exec_res = evaluate_strategy(profile, profile.raw_input, provider=provider)
+        sys_inst = provider.generate_structured.call_args.kwargs["system_instruction"]
+        self.assertIn("Scoring Rubric Anchors", sys_inst)
+        # Missing evidence on score >= 75 is flagged
+        self.assertTrue(
+            any("without stated facts" in a.lower() for a in exec_res.result.technical_feasibility.assumptions)
+        )
+        # Cost normalization remains authoritative even if score wasn't inverted by LLM
+        bad_cost_report = _make_strategist_report(raw_complexity=80, raw_resources=75)
+        bad_cost_report = bad_cost_report.model_copy(
+            update={
+                "implementation_complexity": bad_cost_report.implementation_complexity.model_copy(
+                    update={"score": 80, "raw_score": 80, "is_cost_dimension": False}
+                )
+            }
+        )
+        provider.generate_structured.return_value = bad_cost_report
+        cost_res = evaluate_strategy(profile, profile.raw_input, provider=provider)
+        self.assertEqual(cost_res.result.implementation_complexity.raw_score, 80)
+        self.assertEqual(cost_res.result.implementation_complexity.score, 20)
+        self.assertTrue(cost_res.result.implementation_complexity.is_cost_dimension)
+
 
 if __name__ == "__main__":
     unittest.main()

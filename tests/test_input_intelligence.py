@@ -148,6 +148,130 @@ class TestInputIntelligenceV2(unittest.TestCase):
         self.assertEqual(exec_res.result.completeness_score, 0)
         provider.generate_structured.assert_not_called()
 
+    def test_int001_int002_morphological_grounding_and_adversarial_rejection(self) -> None:
+        raw = (
+            "Build a Python CLI that scans containers in CI/CD pipelines "
+            "for security teams with no database."
+        )
+        # Morphological/plural variations of grounded phrases should pass
+        self.assertTrue(is_claim_grounded_in_source("Scanning containers in CI/CD pipeline", raw))
+        self.assertTrue(is_claim_grounded_in_source("CLI scans container for security team", raw))
+        self.assertTrue(is_claim_grounded_in_source("Built for security teams in pipelines", raw))
+
+        # Adversarial unsupported additions, fabricated metrics, and polarity flips must fail
+        self.assertFalse(is_claim_grounded_in_source("Scanning containers in 50ms latency", raw))
+        self.assertFalse(
+            is_claim_grounded_in_source("Scanning containers with guaranteed zero false positives", raw)
+        )
+        self.assertFalse(is_claim_grounded_in_source("Stores scan results in database", raw))
+
+    def test_stem_token_preserves_protected_technical_identifiers(self) -> None:
+        from ekai_core.modules.input_intelligence import _stem_token
+
+        protected = ("https", "saas", "paas", "iaas", "ddos", "cors", "tls", "grpc", "aws", "k8s")
+        for tok in protected:
+            self.assertEqual(_stem_token(tok), tok)
+            self.assertEqual(_stem_token(tok.upper()), tok)
+
+        # HTTPS and HTTP must remain distinguishable in both directions
+        self.assertNotEqual(_stem_token("https"), _stem_token("http"))
+        self.assertFalse(is_claim_grounded_in_source("HTTP", "Uses HTTPS only"))
+        self.assertFalse(is_claim_grounded_in_source("HTTPS", "Uses HTTP only"))
+
+        # SaaS, PaaS, and IaaS remain distinguishable
+        self.assertEqual(len({_stem_token("saas"), _stem_token("paas"), _stem_token("iaas")}), 3)
+        self.assertFalse(is_claim_grounded_in_source("PaaS", "Multi-tenant SaaS platform"))
+        self.assertFalse(is_claim_grounded_in_source("IaaS", "Multi-tenant SaaS platform"))
+
+        # DDOS does not collapse to DDO
+        self.assertEqual(_stem_token("DDOS"), "ddos")
+        self.assertNotEqual(_stem_token("DDOS"), "ddo")
+
+        # Technical symbols and legitimate inflections remain preserved
+        self.assertEqual(_stem_token("C++"), "c++")
+        self.assertEqual(_stem_token("CI/CD"), "ci/cd")
+        self.assertEqual(_stem_token("scans"), "scan")
+        self.assertEqual(_stem_token("scanning"), "scan")
+        self.assertEqual(_stem_token("containers"), "container")
+
+    def test_sentence_boundary_punctuation_and_internal_dots(self) -> None:
+        # Confirmed sentence-ending period regressions
+        self.assertTrue(is_claim_grounded_in_source("Uses HTTPS.", "Service uses HTTPS, TLS, and CORS!"))
+        self.assertTrue(is_claim_grounded_in_source("C++ engine", "Built with C++ engine."))
+
+        # Punctuation marks: commas, semicolons, colons, exclamation, question marks
+        self.assertTrue(is_claim_grounded_in_source("TLS, CORS", "Supports: TLS; CORS!"))
+        self.assertTrue(is_claim_grounded_in_source("Supports TLS", "Supports: TLS; CORS!"))
+        self.assertTrue(is_claim_grounded_in_source("Supports CI/CD", "Supports CI/CD? Yes, automated."))
+
+        # Internal technical periods and decimal notation remain distinguishable
+        self.assertFalse(is_claim_grounded_in_source("nodejs", "Built with node.js runtime."))
+        self.assertTrue(is_claim_grounded_in_source("node.js", "Built with node.js runtime."))
+        self.assertFalse(is_claim_grounded_in_source("Python 3.1", "Requires Python 3.12."))
+        self.assertTrue(is_claim_grounded_in_source("Python 3.12", "Requires Python 3.12."))
+
+        # Token-boundary protections remain intact
+        self.assertFalse(is_claim_grounded_in_source("HTTP", "Uses HTTPS only."))
+        self.assertFalse(is_claim_grounded_in_source("HTTPS", "Uses HTTP only."))
+        self.assertFalse(is_claim_grounded_in_source("PaaS", "Multi-tenant SaaS platform."))
+        self.assertFalse(is_claim_grounded_in_source("IaaS", "Multi-tenant SaaS platform."))
+
+    def test_phase_33d_structured_extraction_prompt_and_dedup(self) -> None:
+        raw_complete = (
+            "Build a 100% offline air-gapped CLI scanner that calls a live cloud LLM API "
+            "for DevOps teams to detect Dockerfile CVEs and output SARIF reports."
+        )
+        llm_profile = ProjectProfile(
+            raw_input=raw_complete,
+            mode="idea",
+            category="Cybersecurity",
+            summary="Air-gapped Dockerfile scanner.",
+            problem_statement="Detect Dockerfile CVEs before deployment.",
+            proposed_solution="CLI scanner outputting SARIF reports.",
+            core_features=["Dockerfile CVE detection", "SARIF output", "sarif output"],
+            technologies=["Docker", "SARIF"],
+            target_users=["DevOps teams"],
+            stated_facts=["CLI scanner", "output SARIF reports"],
+            ambiguities=["Update cadence unspecified", "  update cadence unspecified  "],
+            contradictions=[
+                "Offline air-gapped requirement conflicts with calling a live cloud LLM API.",
+                "offline air-gapped requirement conflicts with calling a live cloud llm api.",
+            ],
+            completeness_score=75,
+            explicit_scope=True,
+            is_coherent=True,
+        )
+        provider = MagicMock()
+        provider.generate_structured.return_value = llm_profile
+
+        res = analyze_input(raw_complete, mode="idea", provider=provider)
+        sent_prompt = provider.generate_structured.call_args.args[0]
+        for field in (
+            "problem_statement",
+            "proposed_solution",
+            "core_features",
+            "ambiguities",
+            "contradictions",
+        ):
+            self.assertIn(field, sent_prompt)
+        self.assertIn("Do NOT list merely missing information as a contradiction", sent_prompt)
+
+        # Deduplication preserves order and strips whitespace
+        self.assertEqual(res.result.core_features, ["Dockerfile CVE detection", "SARIF output"])
+        self.assertEqual(res.result.ambiguities, ["Update cadence unspecified"])
+        self.assertEqual(len(res.result.contradictions), 1)
+        self.assertEqual(res.result.problem_statement, "Detect Dockerfile CVEs before deployment.")
+        self.assertEqual(res.result.proposed_solution, "CLI scanner outputting SARIF reports.")
+        self.assertTrue(any("contradiction" in w.lower() for w in res.warnings))
+
+        # Incomplete/ambiguous input without contradictions keeps contradictions empty
+        incomplete_res = analyze_input("Smart platform for productivity using modern cloud technologies.")
+        self.assertEqual(incomplete_res.result.contradictions, [])
+
+        # Contradictory offline fallback input populates contradictions deterministically
+        contra_res = analyze_input(raw_complete)
+        self.assertTrue(any("offline" in c.lower() and "cloud" in c.lower() for c in contra_res.result.contradictions))
+
 
 if __name__ == "__main__":
     unittest.main()

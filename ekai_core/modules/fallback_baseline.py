@@ -27,8 +27,169 @@ from ekai_core.schemas import (
 )
 
 _NEGATION_WORDS = frozenset(
-    {"no", "not", "without", "lack", "lacks", "lacking", "missing", "never", "neither", "nor"}
+    {"no", "not", "without", "lack", "lacks", "lacking", "missing", "never", "neither", "nor", "zero"}
 )
+
+# Defensive-tool framing around a security term means the tool inspects/prevents
+# that vulnerability rather than introducing it.
+_DEFENSIVE_BEFORE_RE = re.compile(
+    r"\b(?:detects?|detecting|scans?|scanning|analyzes?|analyzing|finds?|finding|"
+    r"flags?|flagging|parses?|parsing|checks?|checking|monitors?|monitoring|"
+    r"prevents?|preventing|blocks?|blocking|mitigates?|mitigating|stops?|stopping|"
+    r"protects?\s+against|guards?\s+against|audits?|auditing|remediates?|remediating|"
+    r"patches?|patching|fixes?|fixing|eliminates?|eliminating|tests?\s+for|"
+    r"(?:scanner|detector|analyzer|linter|checker|prevention|mitigation|protection|guard|audit)\s+for)\b",
+    re.IGNORECASE,
+)
+_DEFENSIVE_AFTER_RE = re.compile(
+    r"^\s*(?:\w+\s+){0,2}(?:scanner|detector|analyzer|linter|checker|prevention|"
+    r"mitigation|protection|defense|guard|firewall|waf|audit(?:ing)?|remediation|test(?:ing|s)?)\b",
+    re.IGNORECASE,
+)
+
+# Prose-level critical security vulnerability patterns: (root_cause, regex, description).
+_PROSE_SECURITY_RISK_PATTERNS: tuple[tuple[str, str, str], ...] = (
+    (
+        "plaintext_credentials",
+        r"\bplaintext\s+(?:passwords?|credentials?|secrets?|api\s+keys?|tokens?|medical\s+records?|records?|pii|data)\b",
+        "Stores sensitive credentials or records in plaintext without hashing or encryption.",
+    ),
+    (
+        "sql_injection",
+        r"\bsql\s+injection\b|\braw\s+sql\s+string\s+concatenation\b",
+        "SQL injection exposure (e.g., raw SQL string concatenation).",
+    ),
+    (
+        "zero_auth",
+        r"\b(?:zero[- ]auth|no[- ]auth|no\s+auth(?:entication|orization)|without\s+auth(?:entication|orization))\b",
+        "Explicitly lacks authentication or authorization controls.",
+    ),
+    (
+        "no_encryption",
+        r"\b(?:no\s+encryption|without\s+encryption|unencrypted)\b",
+        "Sensitive data is explicitly stored or transmitted without encryption.",
+    ),
+    (
+        "hardcoded_secrets",
+        r"\b(?:hard[- ]?coded\s+(?:secrets?|credentials?|passwords?|api\s+keys?|tokens?))\b",
+        "Contains hardcoded secrets, passwords, or API credentials.",
+    ),
+    (
+        "rce",
+        r"\b(?:rce|remote\s+code\s+execution)\b",
+        "Remote code execution (RCE) exposure detected.",
+    ),
+    (
+        "unauthenticated_access",
+        r"\b(?:unauthenticated(?:\s+access|\s+endpoint|\s+api|\s+admin)?|public\s+admin\s+panel)\b",
+        "Allows unauthenticated or public administrative access.",
+    ),
+)
+
+_OFFLINE_CUE_RE = re.compile(
+    r"\b(?:100%\s+offline|offline[- ]only|air[- ]gapped|zero\s+network(?:\s+access)?|no\s+internet(?:\s+access)?)\b",
+    re.IGNORECASE,
+)
+_CLOUD_API_CUE_RE = re.compile(
+    r"\b(?:live\s+cloud(?:\s+\w+){0,2}\s+api|cloud\s+llm\s+api|remote\s+cloud\s+api|external\s+cloud\s+api|calls?\s+a\s+live\s+cloud)\b",
+    re.IGNORECASE,
+)
+_LOW_RESOURCE_CUE_RE = re.compile(
+    r"\b(?:zero[- ]budget|no\s+budget|\$0\s+budget|solo\s+(?:developer|student|founder|weekend)|single\s+laptop)\b",
+    re.IGNORECASE,
+)
+_EXTREME_INFRA_CUE_RE = re.compile(
+    r"\b(?:70b\s+(?:foundation\s+)?model|foundation\s+model\s+from\s+scratch|gpu\s+cluster|global\s+autonomous|radar\s+infrastructure|real-time\s+multiplayer\s+3d\s+physics\s+mmo)\b",
+    re.IGNORECASE,
+)
+_COMPLIANCE_CLAIM_RE = re.compile(
+    r"\b(?:hipaa|pci[- ]dss|soc\s*2|gdpr|iso\s*27001|fedramp)\s+(?:compliance|compliant)\b|\bfull\s+compliance\b",
+    re.IGNORECASE,
+)
+_MISSING_SECURITY_CONTROL_RE = re.compile(
+    r"\b(?:zero[- ]auth|no[- ]auth|unauthenticated|no\s+auth(?:entication|orization)|no\s+encryption|unencrypted|plaintext|no\s+audit(?:\s+logging)?)\b",
+    re.IGNORECASE,
+)
+
+
+def _is_defensive_mention(text: str, start: int, end: int) -> bool:
+    """Return True if a security term appears in a defensive tool context."""
+    # Inspect the clause immediately preceding the match (back to sentence/comma boundary).
+    clause_start = max(
+        text.rfind(".", 0, start),
+        text.rfind(";", 0, start),
+        text.rfind(",", 0, start),
+        start - 80,
+    )
+    before = text[max(0, clause_start + 1) : start]
+    after = text[end : min(len(text), end + 40)]
+    if _DEFENSIVE_BEFORE_RE.search(before):
+        return True
+    if _DEFENSIVE_AFTER_RE.search(after):
+        return True
+    return False
+
+
+def detect_prose_security_risks(text: str) -> list[tuple[str, str, str]]:
+    """Detect concrete critical security vulnerabilities described in prose.
+
+    Skips mentions framed as defensive scanners, detectors, analyzers, or
+    prevention tools. Returns list of (root_cause, severity, description).
+    """
+    findings: list[tuple[str, str, str]] = []
+    seen_roots: set[str] = set()
+    for root_cause, pattern, description in _PROSE_SECURITY_RISK_PATTERNS:
+        for match in re.finditer(pattern, text, flags=re.IGNORECASE):
+            if _is_defensive_mention(text, match.start(), match.end()):
+                continue
+            if root_cause not in seen_roots:
+                seen_roots.add(root_cause)
+                findings.append((root_cause, "critical", description))
+            break
+    return findings
+
+
+_SINGLE_DEVICE_CUE_RE = re.compile(
+    r"\b(?:single[- ]device|single[- ]node|embedded|standalone\s+desktop|offline\s+desktop)\b",
+    re.IGNORECASE,
+)
+_INFINITE_DISTRIBUTED_CUE_RE = re.compile(
+    r"\b(?:infinite|unlimited)\s+(?:(?:horizontal|distributed|elastic|kubernetes)\s+){0,3}scal(?:ing|ability)\b|"
+    r"\binfinite\s+distributed\s+kubernetes\b",
+    re.IGNORECASE,
+)
+_IMPLAUSIBLE_ABSOLUTE_RE = re.compile(
+    r"\b(?:0\s*ms\s+latency|zero[- ]latency|100%\s+uptime|99\.9999+%\s+uptime|"
+    r"100%\s+accuracy(?:\s+guaranteed)?|100%\s+lossless\s+compression\s+of\s+arbitrary|"
+    r"lossless\s+compression\s+of\s+arbitrary\s+already[- ]compressed)\b",
+    re.IGNORECASE,
+)
+
+
+def detect_contradictions(text: str) -> list[str]:
+    """Deterministically detect explicit contradictions and impossible claims."""
+    contradictions: list[str] = []
+    if _OFFLINE_CUE_RE.search(text) and _CLOUD_API_CUE_RE.search(text):
+        contradictions.append(
+            "Offline or air-gapped requirement conflicts with calling a live cloud API."
+        )
+    if _LOW_RESOURCE_CUE_RE.search(text) and _EXTREME_INFRA_CUE_RE.search(text):
+        contradictions.append(
+            "Zero-budget, solo, or single-laptop scope conflicts with extreme infrastructure or compute requirements."
+        )
+    if _COMPLIANCE_CLAIM_RE.search(text) and _MISSING_SECURITY_CONTROL_RE.search(text):
+        contradictions.append(
+            "Regulatory compliance claim conflicts with explicitly missing core security or audit controls."
+        )
+    if _SINGLE_DEVICE_CUE_RE.search(text) and _INFINITE_DISTRIBUTED_CUE_RE.search(text):
+        contradictions.append(
+            "Single-device, local, or embedded architecture conflicts with unlimited distributed scalability claims."
+        )
+    if _IMPLAUSIBLE_ABSOLUTE_RE.search(text):
+        contradictions.append(
+            "Contains physically implausible or unqualified absolute guarantee (e.g., 0ms latency, 100% uptime/accuracy, or lossless random compression)."
+        )
+    return contradictions
 
 # Fixed tie-breaking precedence when two categories tie on weighted score.
 CATEGORY_PRECEDENCE: tuple[str, ...] = (
@@ -53,6 +214,8 @@ _CATEGORY_WEIGHTED_PATTERNS: dict[str, tuple[tuple[str, int], ...]] = {
         (r"\bsarif\b", 3),
         (r"\bpentest(?:ing)?\b", 3),
         (r"\bvulnerability\b", 3),
+        (r"\bsql\s+injection\b", 3),
+        (r"\bplaintext\s+(?:passwords?|credentials?)\b", 3),
         (r"\bsecurity\b", 2),
         (r"\bsecrets?\b", 2),
         (r"\bencryption\b", 2),
@@ -123,6 +286,7 @@ _TECH_CATALOG: tuple[tuple[str, str], ...] = (
     ("Django", r"\bdjango\b"),
     ("Flask", r"\bflask\b"),
     ("React", r"\breact\b"),
+    ("Node.js", r"\bnode\.?js\b"),
     ("Flutter", r"\bflutter\b"),
     ("PostgreSQL", r"\bpostgres(?:ql)?\b"),
     ("SQLite", r"\bsqlite\b"),
@@ -196,8 +360,19 @@ def assess_text_coherence(text: str) -> bool:
     """Check whether text has normal phrase/sentence structure rather than a raw keyword salad.
 
     Requires normal English structural words (articles/prepositions/conjunctions >= 2,
-    or at least 1 action verb + 1 structural word) and non-repetitive vocabulary.
+    or at least 1 action verb + 1 structural word), non-repetitive vocabulary, and
+    rejects repeated identical/near-identical sentences (ADV-05).
     """
+    raw_sentences = [s.strip() for s in re.split(r"[.!?\n]+", text) if s.strip()]
+    if len(raw_sentences) >= 4:
+        norm_sentences = [
+            re.sub(r"\s+", " ", re.sub(r"[^a-z0-9]+", " ", s.lower())).strip()
+            for s in raw_sentences
+        ]
+        norm_sentences = [s for s in norm_sentences if s]
+        if len(norm_sentences) >= 4 and (len(set(norm_sentences)) / len(norm_sentences)) < 0.50:
+            return False
+
     connectors = len(_CONNECTOR_RE.findall(text))
     action_verbs = len(_ACTION_VERB_RE.findall(text))
     words = re.findall(r"\b\w+\b", text)
@@ -333,7 +508,10 @@ def build_fallback_profile(text: str, mode: Literal["idea", "project"]) -> tuple
         stated_facts=stated_facts,
         inferred_assumptions=inferred_assumptions,
         missing_information=missing_information,
+        contradictions=detect_contradictions(cleaned),
         completeness_score=completeness,
+        is_coherent=is_coherent,
+        explicit_scope=explicit_scope,
     )
     return profile, explicit_scope
 
@@ -485,8 +663,24 @@ def build_fallback_strategist_and_critic(
         improvements.append("Add a clear README with setup, architecture, and usage examples.")
         risk_findings.append(RiskFinding(category="weakness", description=msg, severity="low", root_cause="no_docs"))
 
-    if has_sec:
+    prose_security_risks = detect_prose_security_risks(text)
+    prose_risk_roots = {root for root, _sev, _desc in prose_security_risks}
+    has_critical_security_defect = bool(prose_security_risks)
+
+    if has_sec and not has_critical_security_defect:
         strengths.append("Explicitly considers security or verification controls.")
+    elif prose_security_risks:
+        for root_cause, severity, desc in prose_security_risks:
+            sec_concerns.append(desc)
+            improvements.append("Remediate critical security defect before deployment or release.")
+            risk_findings.append(
+                RiskFinding(
+                    category="security",
+                    description=desc,
+                    severity=severity,
+                    root_cause=root_cause,
+                )
+            )
     elif no_auth or profile.category in {"Web Development", "Mobile Development", "Cybersecurity"}:
         msg = "Authentication, authorization, or input validation is not specified."
         sec_concerns.append(msg)

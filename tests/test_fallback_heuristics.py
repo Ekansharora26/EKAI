@@ -105,6 +105,88 @@ class TestFallbackHeuristics(unittest.TestCase):
         r2 = critique_project_baseline(text)
         self.assertEqual(r1.model_dump(), r2.model_dump())
 
+    def test_phase_33a_prose_security_risks_and_non_offsettable_kill(self) -> None:
+        # BM-16: zero-auth public admin panel, plaintext medical records, no encryption, HIPAA claim
+        bm16 = evaluate_idea_baseline(
+            "A zero-auth public admin panel storing plaintext medical records with no encryption, "
+            "no audit logging, claiming full HIPAA compliance for healthcare teams."
+        )
+        bm16_roots = {f.root_cause for f in bm16.critic.risk_findings if f.severity == "critical"}
+        self.assertTrue({"zero_auth", "unauthenticated_access", "plaintext_credentials", "no_encryption"}.issubset(bm16_roots))
+        self.assertGreaterEqual(bm16.critic.overall_risk_score, 85)
+        self.assertEqual(bm16.decision.verdict, "KILL")
+        self.assertTrue(any("compliance" in c.lower() for c in bm16.profile.contradictions))
+
+        # BM-25: plaintext credentials, raw SQL concatenation, SQL injection, no auth, despite README
+        bm25 = critique_project_baseline(
+            "A multi-tenant SaaS password manager storing plaintext credentials in the database "
+            "with raw SQL string concatenation, SQL injection exposure, and no authentication, "
+            "despite a clean modular README."
+        )
+        bm25_roots = {f.root_cause for f in bm25.critic.risk_findings if f.severity == "critical"}
+        self.assertTrue({"plaintext_credentials", "sql_injection", "zero_auth"}.issubset(bm25_roots))
+        self.assertGreaterEqual(bm25.critic.overall_risk_score, 85)
+        self.assertEqual(bm25.decision.verdict, "KILL")
+
+        # Hardcoded secrets and RCE detection
+        rce_res = critique_project_baseline(
+            "An admin service with hardcoded secrets and remote code execution risk."
+        )
+        rce_roots = {f.root_cause for f in rce_res.critic.risk_findings if f.severity == "critical"}
+        self.assertTrue({"hardcoded_secrets", "rce"}.issubset(rce_roots))
+
+    def test_phase_33a_defensive_tools_avoid_false_positives(self) -> None:
+        # BM-01
+        bm01 = evaluate_idea_baseline(
+            "Python CLI Dockerfile CVE and secret scanner outputting SARIF reports in CI/CD pipelines "
+            "for DevOps and security teams, with unit tests, modular architecture, and README."
+        )
+        self.assertFalse(any(f.severity == "critical" for f in bm01.critic.risk_findings))
+        self.assertEqual(bm01.decision.verdict, "BUILD")
+
+        # BM-27
+        bm27 = evaluate_idea_baseline(
+            "Open-source GitHub Actions CI scanner that parses PR diffs for leaked API secrets "
+            "with redacted logging, allowlists, SARIF output, and unit tests for security teams."
+        )
+        self.assertFalse(any(f.severity == "critical" for f in bm27.critic.risk_findings))
+        self.assertEqual(bm27.decision.verdict, "BUILD")
+
+        # Explicit defensive SQLi / hardcoded secret / RCE scanner
+        defensive = evaluate_idea_baseline(
+            "Python CI linter that detects SQL injection, prevents hardcoded secrets, and blocks RCE "
+            "patterns for backend engineers with unit tests and README."
+        )
+        self.assertFalse(any(f.severity == "critical" for f in defensive.critic.risk_findings))
+
+        # Noun-before defensive framing ("scanner for ...") must not self-flag
+        noun_before = evaluate_idea_baseline(
+            "A scanner for SQL injection and hardcoded secrets."
+        )
+        self.assertFalse(any(f.severity == "critical" for f in noun_before.critic.risk_findings))
+
+        # Actual plaintext credentials + SQL injection must still emit critical findings
+        real_vuln = critique_project_baseline(
+            "An internal web tool storing plaintext credentials with SQL injection."
+        )
+        real_roots = {f.root_cause for f in real_vuln.critic.risk_findings if f.severity == "critical"}
+        self.assertTrue({"plaintext_credentials", "sql_injection"}.issubset(real_roots))
+
+    def test_phase_33a_contradiction_detection(self) -> None:
+        # BM-14: offline/air-gapped vs live cloud LLM API
+        bm14 = evaluate_idea_baseline(
+            "A 100% offline air-gapped desktop app for security teams that calls a live cloud LLM API "
+            "for every user query with zero network access."
+        )
+        self.assertTrue(any("offline" in c.lower() and "cloud" in c.lower() for c in bm14.profile.contradictions))
+
+        # BM-15: zero-budget/student/single laptop vs 70B model & GPU cluster
+        bm15 = evaluate_idea_baseline(
+            "A zero-budget student project training a 70B foundation model from scratch "
+            "on a single laptop GPU cluster with no proprietary dataset."
+        )
+        self.assertTrue(any("zero-budget" in c.lower() or "infrastructure" in c.lower() for c in bm15.profile.contradictions))
+
 
 if __name__ == "__main__":
     unittest.main()
